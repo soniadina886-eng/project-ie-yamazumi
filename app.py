@@ -1,489 +1,527 @@
 import streamlit as st
 import pandas as pd
 import numpy as np
-from streamlit_gsheets import GSheetsConnection
-import plotly.express as px
-from datetime import datetime
 from difflib import SequenceMatcher
 import re
 import io
 
-st.set_page_config(page_title="IE Measurement - Season Comparator & Productivity Engine", layout="wide")
+# ==========================================
+# KONFIGURASI HALAMAN & TAMPILAN MODERN
+# ==========================================
+st.set_page_config(
+    page_title="Update Yamazumi to New Season",
+    page_icon="👟",
+    layout="wide"
+)
 
-# Koneksi ke Database Google Sheets
-conn = st.connection("gsheets", type=GSheetsConnection)
+st.markdown("""
+<style>
+    .block-container { padding-top: 2rem; padding-bottom: 2rem; }
+    div[data-testid="stMetric"] {
+        background-color: #f8fafc;
+        border: 1px solid #e2e8f0;
+        padding: 1rem 1.2rem;
+        border-radius: 12px;
+        box-shadow: 0 1px 2px rgba(0,0,0,0.04);
+    }
+</style>
+""", unsafe_allow_html=True)
 
 # ==========================================
-# 1. KONFIGURASI DEPARTEMEN YAMAZUMI & PFC
+# 1. KONFIGURASI DEPARTEMEN YAMAZUMI
 # ==========================================
 DEPT_CONFIG = [
-    {"dept": "Cutting", "sheet": "Cutting", "col_proc": 3, "col_gwt": 11, "col_mp": 14, "col_blc": 17, "start_row": 7},
-    {"dept": "Cut-Prep", "sheet": "Cut-Prep", "col_proc": 3, "col_gwt": 8, "col_mp": 9, "col_blc": 15, "start_row": 7},
-    {"dept": "Prep 1", "sheet": "Prep 1", "col_proc": 3, "col_gwt": 8, "col_mp": 12, "col_blc": 13, "start_row": 7},
-    {"dept": "DNS", "sheet": "DNS", "col_proc": 3, "col_gwt": 10, "col_mp": 14, "col_blc": 17, "start_row": 7},
-    {"dept": "CSC", "sheet": "CSC", "col_proc": 3, "col_gwt": 8, "col_mp": 12, "col_blc": 15, "start_row": 7},
-    {"dept": "Prep 2", "sheet": "Prep 2", "col_proc": 3, "col_gwt": 8, "col_mp": 12, "col_blc": 13, "start_row": 7},
-    {"dept": "Stitching", "sheet": "Stit", "col_proc": 2, "col_gwt": 7, "col_mp": 8, "col_blc": 12, "start_row": 7},
-    {"dept": "Corona Treatment", "sheet": "Corona Treatment", "col_proc": 2, "col_gwt": 6, "col_mp": 7, "col_blc": 8, "start_row": 7},
-    {"dept": "Assembly", "sheet": "Assy", "col_proc": 1, "col_gwt": 5, "col_mp": 6, "col_blc": 10, "start_row": 7},
+    {"dept": "Cutting", "sheet": "Cutting", "col_proc": 3, "col_mp": 14, "start_row": 7},
+    {"dept": "Cut-Prep", "sheet": "Cut-Prep", "col_proc": 3, "col_mp": 9, "start_row": 7},
+    {"dept": "Prep 1", "sheet": "Prep 1", "col_proc": 3, "col_mp": 12, "start_row": 7},
+    {"dept": "DNS", "sheet": "DNS", "col_proc": 3, "col_mp": 14, "start_row": 7},
+    {"dept": "CSC", "sheet": "CSC", "col_proc": 3, "col_mp": 12, "start_row": 7},
+    {"dept": "Prep 2", "sheet": "Prep 2", "col_proc": 3, "col_mp": 12, "start_row": 7},
+    {"dept": "Stitching", "sheet": "Stit", "col_proc": 2, "col_mp": 8, "start_row": 7},
+    {"dept": "Corona Treatment", "sheet": "Corona Treatment", "col_proc": 2, "col_mp": 7, "start_row": 7},
+    {"dept": "Assembly", "sheet": "Assy", "col_proc": 1, "col_mp": 6, "start_row": 7},
 ]
 
-# Mapping kode awalan sheet PFC Nike standar ke Departemen Yamazumi
-PFC_DEPT_PREFIXES = {
-    "Cutting": ("UP01", "UP02", "UP03", "UP04"),
-    "Cut-Prep": ("UP05", "UP06", "UP07", "UP08", "UP09", "UP10", "UP11", "UP12", "UP13"),
-    "DNS": ("UC03", "UC04", "UC05", "UE01"),
-    "Prep 1": ("UC01", "UC02", "UE02", "UE03", "UE04", "UE05", "UE06", "UE07"),
-    "CSC": ("UC06",),
-    "Stitching": ("UC07",),
-    "Corona Treatment": ("BE08",),
-    "Assembly": ("AS01", "AS02", "AS03"),
-}
+# Posisi aktual di Yamazumi yang memang tidak ada di PFC (Water Spider, dll.)
+ACTUAL_NON_PFC_KEYWORDS = (
+    "water spider", "waterspider", "ws ", "ws-", "setting component",
+    "indirect", "input assembling", "material handler"
+)
 
-def hitung_harmonic_pph(pph_series):
-    valid = [p for p in pph_series if p > 0]
+def is_actual_non_pfc(proc_name, cat_name=""):
+    combined = f"{proc_name} {cat_name}".lower().strip()
+    if combined == "ws" or combined.startswith("ws "):
+        return True
+    return any(kw in combined for kw in ACTUAL_NON_PFC_KEYWORDS)
+
+def hitung_harmonic_pph(pph_list):
+    valid = [p for p in pph_list if p > 0]
     if not valid:
         return 0.0
     return 1.0 / sum(1.0 / p for p in valid)
 
-def bersihkan_teks(teks):
+# ==========================================
+# 2. OTAK SEMANTIK PROSES SEPATU (PFC <-> YAMAZUMI)
+# ==========================================
+IE_SYNONYMS = {
+    r'\b1st\b': 'first', r'\b2nd\b': 'second', r'\b3rd\b': 'third', r'\b4th\b': 'fourth',
+    r'\bcutting\b': 'cut', r'\bcutt\b': 'cut', r'\bcuts\b': 'cut',
+    r'\bplc\b': 'placement', r'\bplace\b': 'placement', r'\bputting\b': 'placement', r'\bput\b': 'placement',
+    r'\bmed\b': 'medial', r'\blat\b': 'lateral',
+    r'\brf\b': 'reinforcer', r'\breinf\b': 'reinforcer',
+    r'\btriming\b': 'trimming', r'\btrim\b': 'trimming',
+    r'\btunel\b': 'tunnel', r'\bprep\b': 'preparation',
+    r'\bstch\b': 'stitch', r'\bstitching\b': 'stitch', r'\bsew\b': 'stitch', r'\bsewing\b': 'stitch',
+    r'\bsurge\b': 'serge', r'\boverlock\b': 'serge',
+    r'\bzg\b': 'zigzag', r'\bzig zag\b': 'zigzag',
+    r'\bhm\b': 'hotmelt', r'\bhot melt\b': 'hotmelt',
+    r'\bpull tab\b': 'pulltab', r'\btoe box\b': 'toebox', r'\bback part\b': 'backpart',
+    r'\bheat set\b': 'heatset', r'\bheat setter\b': 'heatset',
+    r'\balumunium\b': 'aluminum', r'\beye stay\b': 'eyestay',
+    r'\b\d+\s*pin\b': '', r'\b\d+\s*mm\b': '', r'\b\d+\s*cm\b': '',
+}
+
+PROCESS_ACTIONS = {
+    'cut', 'skiving', 'skive', 'split', 'splitting', 'emboss', 'deboss', 'screen', 'print',
+    'printing', 'heat', 'heatset', 'press', 'pressing', 'mold', 'molding', 'stitch', 'serge',
+    'zigzag', 'bartack', 'backtack', 'placement', 'attach', 'attaching', 'apply', 'cement',
+    'cementing', 'primer', 'priming', 'buff', 'buffing', 'rough', 'roughing', 'clean', 'cleaning',
+    'wash', 'washing', 'corona', 'uv', 'laser', 'punch', 'punching', 'perforation', 'fold',
+    'folding', 'turn', 'turning', 'trimming', 'remove', 'peel', 'mark', 'marking', 'roll',
+    'rolling', 'hammer', 'pound', 'pounding', 'lasting', 'lace', 'lacing', 'insert', 'pack',
+    'packing', 'qc', 'check', 'inspect', 'inspection', 'cooling', 'chiller', 'dry', 'drying',
+    'hotmelt', 'laminate', 'lamination', 'weld', 'welding', 'hf', 'frequency', 'first', 'second', 'third'
+}
+
+STOPWORDS_IE = {
+    'on', 'to', 'and', 'the', 'of', 'with', 'in', 'at', 'for', 'a', 'an',
+    'use', 'using', 'jig', 'tool', 'area', 'after', 'before', 'top', 'bottom',
+    'extra', 'material', 'component', 'process', 'by', 'from', 'into', 'then',
+    'part', 'name', 'description', 'upper', 'bol', 'outsole', 'left', 'right', 'pair'
+}
+
+def normalisasi_teks(teks):
     s = str(teks).lower().strip()
+    for pat, rep in IE_SYNONYMS.items():
+        s = re.sub(pat, rep, s)
     s = re.sub(r'[^a-z0-9\s]', ' ', s)
     s = re.sub(r'\s+', ' ', s).strip()
     return s
 
-def hitung_kemiripan(teks1, teks2):
-    t1 = bersihkan_teks(teks1)
-    t2 = bersihkan_teks(teks2)
-    if not t1 or not t2:
-        return 0.0
-    if t1 == t2:
+def ekstrak_konsep_proses(teks):
+    clean = normalisasi_teks(teks)
+    tokens = [w for w in clean.split() if len(w) > 1 and w not in STOPWORDS_IE]
+    actions = {w for w in tokens if w in PROCESS_ACTIONS}
+    return " ".join(tokens), set(tokens), actions
+
+def word_fuzzy_match(w1, w2):
+    if w1 == w2:
         return 1.0
-    # Cek jika salah satu merupakan bagian utama dari yang lain (misal "eyestay medial" di dalam "eyestay medial - first cut")
-    if len(t1) >= 5 and (t1 in t2 or t2 in t1):
+    if len(w1) >= 4 and len(w2) >= 4 and (w1 in w2 or w2 in w1):
         return 0.90
-    # Token overlap (Jaccard) + SequenceMatcher
-    set1, set2 = set(t1.split()), set(t2.split())
-    stop = {'on', 'to', 'and', 'the', 'of', 'with', 'in', 'at', 'for', 'a'}
-    set1, set2 = set1 - stop, set2 - stop
-    jaccard = len(set1 & set2) / len(set1 | set2) if (set1 | set2) else 0.0
-    seq = SequenceMatcher(None, t1, t2).ratio()
-    return max(seq, (0.6 * jaccard + 0.4 * seq))
+    return SequenceMatcher(None, w1, w2).ratio()
+
+def hitung_kecocokan_proses(teks_a, teks_b):
+    clean_a, tok_a, act_a = ekstrak_konsep_proses(teks_a)
+    clean_b, tok_b, act_b = ekstrak_konsep_proses(teks_b)
+
+    if not tok_a or not tok_b:
+        return 0.0
+    if clean_a == clean_b:
+        return 1.0
+    if len(clean_a) >= 5 and (clean_a in clean_b or clean_b in clean_a):
+        return 0.95
+
+    skor_a = sum(
+        max(word_fuzzy_match(wa, wb) for wb in tok_b)
+        for wa in tok_a
+        if max(word_fuzzy_match(wa, wb) for wb in tok_b) >= 0.80
+    ) / len(tok_a)
+
+    skor_b = sum(
+        max(word_fuzzy_match(wb, wa) for wa in tok_a)
+        for wb in tok_b
+        if max(word_fuzzy_match(wb, wa) for wa in tok_a) >= 0.80
+    ) / len(tok_b)
+
+    action_bonus = 0.0
+    if act_a and act_b:
+        irisan_act = act_a & act_b
+        if irisan_act:
+            action_bonus = 0.12 * (len(irisan_act) / max(len(act_a), len(act_b)))
+
+    seq_sim = SequenceMatcher(None, clean_a, clean_b).ratio()
+    skor_inti = 0.5 * skor_a + 0.5 * skor_b
+    return min(1.0, 0.78 * skor_inti + 0.22 * seq_sim + action_bonus)
 
 # ==========================================
-# 2. PARSER YAMAZUMI MASTER LAMA
+# 3. PARSER PROSES PFC (FOKUS PADA PROSES KERJA)
 # ==========================================
-def parse_yamazumi_full(file):
+def baca_proses_pfc(file):
+    """Membaca khusus aktivitas/deskripsi proses dari file PFC."""
     xls = pd.ExcelFile(file)
-    
+    records = []
+    seen = set()
+
+    skip_sheets = ('LAYOUT', 'SKETCH', 'SPEC', 'CSS', 'INDEX', 'COVER', 'CHECKLIST', 'WEIGHT', 'CHEMICAL', 'OVERVIEW')
+    header_labels = {
+        'part name', 'description', 'process', 'nan', 'no', 'bol',
+        'comments', 'process information', 'material', 'jig type',
+        'needle', 'thread', 'stitch', 'spi', 'page', 'upper bol', 'outsole bol', 'bottom bol'
+    }
+
+    for sheet in xls.sheet_names:
+        s_up = sheet.strip().upper()
+        if any(sk in s_up for sk in skip_sheets):
+            continue
+
+        df_s = pd.read_excel(xls, sheet_name=sheet, header=None)
+        max_r, max_c = df_s.shape
+
+        for r in range(max_r):
+            for c in range(min(50, max_c)):
+                val = str(df_s.iloc[r, c]).strip() if pd.notna(df_s.iloc[r, c]) else ""
+                val_up = val.upper()
+
+                if val_up == "PART NAME":
+                    part_val, desc_val = "", ""
+                    for cc in range(c + 1, min(c + 12, max_c)):
+                        v = df_s.iloc[r, cc]
+                        if pd.notna(v) and str(v).strip() and str(v).strip().lower() not in header_labels:
+                            part_val = re.sub(r'\s+', ' ', str(v)).strip()
+                            break
+                    if r + 1 < max_r:
+                        for cc in range(c + 1, min(c + 15, max_c)):
+                            v = df_s.iloc[r + 1, cc]
+                            if pd.notna(v) and str(v).strip() and str(v).strip().lower() not in header_labels:
+                                desc_val = re.sub(r'\s+', ' ', str(v)).strip()
+                                break
+
+                    if not desc_val:
+                        continue
+
+                    label_proses = f"{part_val} - {desc_val}" if part_val else desc_val
+                    key = (sheet, label_proses.lower())
+                    if key not in seen:
+                        seen.add(key)
+                        records.append({
+                            "Sheet_PFC": sheet,
+                            "Deskripsi_Proses": desc_val,
+                            "Proses_PFC": label_proses,
+                            "Normalized": normalisasi_teks(label_proses)
+                        })
+
+                elif val_up == "PROCESS" and c <= 6:
+                    for rr in range(r + 1, max_r):
+                        no_v = str(df_s.iloc[rr, 1]).strip() if pd.notna(df_s.iloc[rr, 1]) else ""
+                        proc_v = str(df_s.iloc[rr, c]).strip() if pd.notna(df_s.iloc[rr, c]) else ""
+                        if no_v.isdigit() and len(proc_v) >= 3 and proc_v.lower() not in header_labels:
+                            proc_clean = re.sub(r'\s+', ' ', proc_v).strip()
+                            key = (sheet, proc_clean.lower())
+                            if key not in seen:
+                                seen.add(key)
+                                records.append({
+                                    "Sheet_PFC": sheet,
+                                    "Deskripsi_Proses": proc_clean,
+                                    "Proses_PFC": proc_clean,
+                                    "Normalized": normalisasi_teks(proc_clean)
+                                })
+
+    return pd.DataFrame(records)
+
+# ==========================================
+# 4. PARSER YAMAZUMI (EXACT MP & PPH)
+# ==========================================
+def baca_yamazumi_exact(file):
+    xls = pd.ExcelFile(file)
     df_sum = pd.read_excel(xls, sheet_name='Summary', header=None)
     season = str(df_sum.iloc[3, 1]).strip()
     model_name = str(df_sum.iloc[4, 1]).strip()
     style = str(df_sum.iloc[5, 1]).strip()
     hourly_target = float(pd.to_numeric(df_sum.iloc[3, 5], errors='coerce'))
-    
+
     df_prod = pd.read_excel(xls, sheet_name='Productivity', header=None)
-    pph_commit_lama = float(pd.to_numeric(df_prod.iloc[5, 11], errors='coerce') or 0)
-    pph_blc_lama = float(pd.to_numeric(df_prod.iloc[12, 11], errors='coerce') or 0)
-    pph_std_lama = float(pd.to_numeric(df_prod.iloc[19, 11], errors='coerce') or 0)
-    
-    indirect_std_mp = 3.12
-    indirect_blc_mp = 3.5
+    pph_sheet_lama = float(pd.to_numeric(df_prod.iloc[19, 11], errors='coerce') or 0)
+
+    indirect_std_mp = 3.115015
     if 'Indirect List' in xls.sheet_names:
         df_ind = pd.read_excel(xls, sheet_name='Indirect List', header=None)
         val_std = pd.to_numeric(df_ind.iloc[17, 5], errors='coerce')
-        val_blc = pd.to_numeric(df_ind.iloc[17, 6], errors='coerce')
-        if not np.isnan(val_std): indirect_std_mp = float(val_std)
-        if not np.isnan(val_blc): indirect_blc_mp = float(val_blc)
+        if not np.isnan(val_std):
+            indirect_std_mp = float(val_std)
 
-    all_processes = []
+    rows = []
     for cfg in DEPT_CONFIG:
         if cfg["sheet"] not in xls.sheet_names:
             continue
         df_d = pd.read_excel(xls, sheet_name=cfg["sheet"], header=None)
         for r in range(cfg["start_row"], len(df_d)):
             first_col = str(df_d.iloc[r, 0]).strip().lower()
-            if first_col == 'total' or 'total' in str(df_d.iloc[r, cfg["col_proc"]]).strip().lower():
+            proc_val = df_d.iloc[r, cfg["col_proc"]]
+            if first_col == 'total' or 'total' in str(proc_val).strip().lower():
                 break
-            proc_name = df_d.iloc[r, cfg["col_proc"]]
-            if pd.isna(proc_name):
+            if pd.isna(proc_val):
                 continue
-            proc_str = str(proc_name).strip()
+            proc_str = str(proc_val).strip()
             if len(proc_str) < 3 or proc_str.lower() in ['process', 'component name', 'nan']:
                 continue
-            
-            gwt = pd.to_numeric(df_d.iloc[r, cfg["col_gwt"]], errors='coerce')
+            cat_str = str(df_d.iloc[r, 2]).strip() if cfg["col_proc"] > 2 and pd.notna(df_d.iloc[r, 2]) else ""
             std_mp = pd.to_numeric(df_d.iloc[r, cfg["col_mp"]], errors='coerce')
-            blc_mp = pd.to_numeric(df_d.iloc[r, cfg["col_blc"]], errors='coerce')
-            
-            gwt = 0.0 if pd.isna(gwt) else float(gwt)
             std_mp = 0.0 if pd.isna(std_mp) else float(std_mp)
-            blc_mp = 0.0 if pd.isna(blc_mp) else float(blc_mp)
-            
-            if gwt > 0 or std_mp > 0:
-                all_processes.append({
-                    "Department": cfg["dept"],
-                    "Process": proc_str,
-                    "GWT": gwt,
-                    "Standard_MP": std_mp,
-                    "Blc_MP": blc_mp
-                })
-                
-    df_all_proc = pd.DataFrame(all_processes)
+            rows.append({
+                "Department": cfg["dept"],
+                "Process": proc_str,
+                "Is_Actual_Non_PFC": is_actual_non_pfc(proc_str, cat_str),
+                "Standard_MP": std_mp
+            })
+
     meta = {
         "season": season,
-        "model_name": model_name,
+        "model": model_name,
         "style": style,
         "hourly_target": hourly_target,
-        "pph_commit_lama": pph_commit_lama,
-        "pph_blc_lama": pph_blc_lama,
-        "pph_std_lama": pph_std_lama,
-        "indirect_std_mp": indirect_std_mp,
-        "indirect_blc_mp": indirect_blc_mp
+        "pph_sheet_lama": pph_sheet_lama,
+        "indirect_std_mp": indirect_std_mp
     }
-    return meta, df_all_proc
+    return meta, pd.DataFrame(rows)
 
 # ==========================================
-# 3. PARSER DINAMIS SELURUH SHEET PFC NIKE
+# 5. ANTARMUKA WEBSITE (ALUR 3 LANGKAH)
 # ==========================================
-def parse_pfc_dinamis(file):
-    xls = pd.ExcelFile(file)
-    pfc_records = []
-    seen = set()
+st.title("👟 Update Yamazumi to New Season")
+st.caption("Fokus pada **Aktivitas Proses**: **1) Compare Proses PFC Lama vs PFC Baru** $\rightarrow$ **2) Cek & Hapus Proses di Yamazumi** $\rightarrow$ **3) Update Otomatis M/P & PPH**")
 
-    ignore_exact = {
-        'part name', 'description', 'process', 'upper bol', 'outsole bol',
-        'counter', 'strobel', 'nan', 'no', 'bol', 'comments', 'process information'
-    }
+col1, col2, col3 = st.columns(3)
+with col1:
+    file_pfc_lama = st.file_uploader("1️⃣ Upload PFC LAMA (.xlsx)", type=["xlsx"])
+with col2:
+    file_pfc_baru = st.file_uploader("2️⃣ Upload PFC BARU (.xlsx)", type=["xlsx"])
+with col3:
+    file_ymz = st.file_uploader("3️⃣ Upload Yamazumi (.xlsx)", type=["xlsx"])
 
-    for sheet_name in xls.sheet_names:
-        s_upper = sheet_name.strip().upper()
-        # Abaikan sheet layout/sketch/spec/cover yang bukan daftar operasi
-        if any(skip in s_upper for skip in ['LAYOUT', 'SKETCH', 'SPEC', 'CSS', 'INDEX', 'COVER', 'PROCESS FLOW CHART', 'CHECKLIST', 'WEIGHT', 'EXCEPTION', 'BOL LIST', 'CHEMICAL']):
+if file_pfc_lama and file_pfc_baru and file_ymz:
+    with st.spinner("Membandingkan daftar proses PFC Lama vs PFC Baru, lalu mengecek dampaknya ke Yamazumi..."):
+        df_pfc_old = baca_proses_pfc(file_pfc_lama)
+        df_pfc_new = baca_proses_pfc(file_pfc_baru)
+        meta, df_ymz = baca_yamazumi_exact(file_ymz)
+
+    if df_pfc_old.empty or df_pfc_new.empty:
+        st.error("Gagal membaca daftar proses pada salah satu file PFC. Pastikan file PFC yang diunggah valid.")
+        st.stop()
+
+    st.markdown("---")
+    st.subheader(f"📦 Model: {meta['model']} | Style: {meta['style']} | Hourly Target: {int(meta['hourly_target'])} pairs/jam")
+
+    # ==========================================
+    # TAHAP 1: COMPARE PROSES PFC LAMA VS PFC BARU
+    # ==========================================
+    new_norm_set = set(df_pfc_new['Normalized'])
+    old_norm_set = set(df_pfc_old['Normalized'])
+
+    pfc_hilang_list = []
+    for _, r_old in df_pfc_old.iterrows():
+        if r_old['Normalized'] in new_norm_set:
             continue
-
-        # Deteksi departemen berdasarkan kode awalan sheet PFC Nike
-        detected_dept = None
-        for dept_name, prefixes in PFC_DEPT_PREFIXES.items():
-            if s_upper.startswith(prefixes):
-                detected_dept = dept_name
-                break
-        if not detected_dept:
-            continue
-
-        df_s = pd.read_excel(xls, sheet_name=sheet_name, header=None)
-        max_r = len(df_s)
-        max_c = min(55, df_s.shape[1])  # Abaikan kolom referensi paling kanan (>= col 60)
-
-        for r in range(3, max_r):
-            for c in range(max_c):
-                val = str(df_s.iloc[r, c]).strip() if pd.notna(df_s.iloc[r, c]) else ""
-                val_up = val.upper()
-
-                # Pola 1: Format Block Nike (UP01, UC07, dll.) -> ada label PART NAME & DESCRIPTION
-                if val_up == "PART NAME":
-                    part_val = ""
-                    desc_val = ""
-                    # Cari nilai PART NAME di sebelah kanan baris yang sama
-                    for cc in range(c + 1, min(c + 12, max_c)):
-                        v = df_s.iloc[r, cc]
-                        if pd.notna(v) and str(v).strip() and str(v).strip().upper() not in ignore_exact:
-                            part_val = str(v).strip()
-                            break
-                    # Cari nilai DESCRIPTION di baris tepat di bawahnya
-                    if r + 1 < max_r:
-                        for cc in range(c + 1, min(c + 12, max_c)):
-                            v = df_s.iloc[r + 1, cc]
-                            if pd.notna(v) and str(v).strip() and str(v).strip().upper() not in ignore_exact:
-                                desc_val = str(v).strip()
-                                break
-                    
-                    if part_val and part_val.lower() not in ignore_exact:
-                        combined = f"{part_val} ({desc_val})" if desc_val else part_val
-                        key = (detected_dept, combined.lower())
-                        if key not in seen:
-                            seen.add(key)
-                            pfc_records.append({
-                                "Department": detected_dept,
-                                "Sheet_PFC": sheet_name,
-                                "Part_Name": part_val,
-                                "PFC_Process": combined
-                            })
-
-                # Pola 2: Format Tabel Urut (AS02-Assembly, BE08-Corona Treatment, SF01) -> Header 'PROCESS' di kolom 3
-                elif val_up == "PROCESS" and c <= 5:
-                    for rr in range(r + 1, max_r):
-                        no_val = str(df_s.iloc[rr, 1]).strip() if pd.notna(df_s.iloc[rr, 1]) else ""
-                        proc_v = str(df_s.iloc[rr, c]).strip() if pd.notna(df_s.iloc[rr, c]) else ""
-                        if no_val.isdigit() and len(proc_v) >= 3 and proc_v.lower() not in ignore_exact:
-                            key = (detected_dept, proc_v.lower())
-                            if key not in seen:
-                                seen.add(key)
-                                pfc_records.append({
-                                    "Department": detected_dept,
-                                    "Sheet_PFC": sheet_name,
-                                    "Part_Name": proc_v,
-                                    "PFC_Process": proc_v
-                                })
-
-    return pd.DataFrame(pfc_records)
-
-# ==========================================
-# 4. ANTARMUKA WEBSITE IE MEASUREMENT
-# ==========================================
-st.title("👟 IE Measurement: Auto-Compare PFC & Productivity Engine")
-st.markdown("Otomatisasi *compare* **PFC Season Lama vs Baru** (berbasis kode *sheet* standar PFC & *Smart Fuzzy Matching*), kalkulasi ulang **M/P per Departemen**, hingga **Total PPH (Harmonic Formula)**.")
-
-tab1, tab2 = st.tabs(["⚙️ 1. Compare Season & Update Productivity", "☁️ 2. Database Online Tim IE (Export SPSS)"])
-
-with tab1:
-    c1, c2 = st.columns(2)
-    with c1:
-        file_ymz = st.file_uploader("1️⃣ Upload File Yamazumi Master LAMA (.xlsx)", type=["xlsx"])
-    with c2:
-        file_pfc = st.file_uploader("2️⃣ Upload File PFC Season BARU (.xlsx)", type=["xlsx"])
-
-    if file_ymz and file_pfc:
-        try:
-            with st.spinner("Membaca seluruh sheet Yamazumi & kode operasi PFC..."):
-                meta, df_old = parse_yamazumi_full(file_ymz)
-                df_pfc_new = parse_pfc_dinamis(file_pfc)
-
-            if df_pfc_new.empty:
-                st.warning("Tidak ditemukan sheet berkode standar PFC (UP01, UC07, AS02, dll.) pada file PFC yang diunggah.")
-                st.stop()
-
-            st.markdown("---")
-            st.subheader(f"📦 Model: {meta['model_name']} | Style: {meta['style']}")
-
-            col_s1, col_s2, col_s3, col_s4 = st.columns(4)
-            with col_s1:
-                season_baru = st.text_input("Season Baru", value="SU27")
-            with col_s2:
-                target_baru = st.number_input("Hourly Target Baru (Pairs/Jam)", value=int(meta['hourly_target']), step=10)
-            with col_s3:
-                takt_time_baru = 3600.0 / target_baru
-                st.metric("Takt Time Baru", f"{takt_time_baru:.2f} detik")
-            with col_s4:
-                threshold_sim = st.slider("Sensitivitas Kemiripan Nama (%)", min_value=40, max_value=90, value=60, step=5) / 100.0
-
-            # ==========================================
-            # SMART FUZZY MATCHING PER DEPARTEMEN
-            # ==========================================
-            matched_rows = []
-            matched_pfc_indices = set()
-
-            for idx_old, row_old in df_old.iterrows():
-                dept_old = row_old['Department']
-                proc_old = row_old['Process']
-
-                # Prioritaskan pencarian di departemen yang sama, lalu seluruh PFC sebagai cadangan
-                sub_pfc = df_pfc_new[df_pfc_new['Department'] == dept_old]
-                if sub_pfc.empty:
-                    sub_pfc = df_pfc_new
-
-                best_score = 0.0
-                best_pfc_idx = None
-                best_pfc_name = "-"
-
-                for idx_pfc, row_pfc in sub_pfc.iterrows():
-                    s1 = hitung_kemiripan(proc_old, row_pfc['Part_Name'])
-                    s2 = hitung_kemiripan(proc_old, row_pfc['PFC_Process'])
-                    score = max(s1, s2)
-                    if score > best_score:
-                        best_score = score
-                        best_pfc_idx = idx_pfc
-                        best_pfc_name = row_pfc['PFC_Process']
-
-                is_match = best_score >= threshold_sim
-                if is_match and best_pfc_idx is not None:
-                    matched_pfc_indices.add(best_pfc_idx)
-
-                matched_rows.append({
-                    "Tetap_Dipakai": is_match,
-                    "Department": dept_old,
-                    "Proses_Yamazumi_Lama": proc_old,
-                    "Padanan_di_PFC_Baru": best_pfc_name if best_score >= 0.40 else "(Tidak ditemukan)",
-                    "Kemiripan_%": round(best_score * 100, 1),
-                    "GWT": row_old['GWT'],
-                    "Standard_MP_Lama": row_old['Standard_MP'],
-                    "Blc_MP_Lama": row_old['Blc_MP']
-                })
-
-            df_compare_all = pd.DataFrame(matched_rows)
-
-            st.markdown("### 🔍 Verifikasi Pencocokan Proses (Yamazumi Lama vs PFC Baru)")
-            st.caption("Centang **Tetap_Dipakai** jika nama proses berbeda tapi sebenarnya sama. Uncheck jika proses tersebut benar-benar dihapus di season baru.")
-            
-            edited_compare = st.data_editor(
-                df_compare_all,
-                column_config={
-                    "Tetap_Dipakai": st.column_config.CheckboxColumn("Tetap Dipakai?", default=True),
-                    "Kemiripan_%": st.column_config.ProgressColumn("Kemiripan Nama", min_value=0, max_value=100, format="%.0f%%"),
-                    "GWT": st.column_config.NumberColumn("GWT (detik)", format="%.2f")
-                },
-                disabled=["Department", "Proses_Yamazumi_Lama", "Padanan_di_PFC_Baru", "Kemiripan_%", "Standard_MP_Lama", "Blc_MP_Lama"],
-                use_container_width=True,
-                height=320
-            )
-
-            df_retained = edited_compare[edited_compare['Tetap_Dipakai'] == True].copy()
-            df_deleted = edited_compare[edited_compare['Tetap_Dipakai'] == False].copy()
-
-            df_retained['Standard_MP_Baru'] = df_retained['GWT'] / takt_time_baru
-            df_retained['Blc_MP_Baru'] = np.ceil(df_retained['Standard_MP_Baru'])
-
-            # Proses di PFC Baru yang belum terpasang dengan Yamazumi Lama
-            unmatched_pfc = df_pfc_new.drop(index=list(matched_pfc_indices), errors='ignore').copy()
-
-            col_d1, col_d2 = st.columns(2)
-            with col_d1:
-                st.error(f"🗑️ Proses Dihapus / Tidak Dipakai ({len(df_deleted)} proses)")
-                st.dataframe(df_deleted[['Department', 'Proses_Yamazumi_Lama', 'GWT', 'Standard_MP_Lama']], use_container_width=True, height=240)
-
-            with col_d2:
-                st.success(f"➕ Kandidat Proses Baru dari PFC ({len(unmatched_pfc)} item)")
-                if len(unmatched_pfc) > 0:
-                    dept_options = [c["dept"] for c in DEPT_CONFIG]
-                    df_added_init = pd.DataFrame({
-                        "Tambah_Proses": [False] * len(unmatched_pfc),
-                        "Department": unmatched_pfc['Department'].tolist(),
-                        "Process": unmatched_pfc['PFC_Process'].tolist(),
-                        "GWT": [15.0] * len(unmatched_pfc)
-                    })
-                    edited_added_raw = st.data_editor(
-                        df_added_init,
-                        column_config={
-                            "Tambah_Proses": st.column_config.CheckboxColumn("Masukkan?", default=False),
-                            "Department": st.column_config.SelectboxColumn("Departemen", options=dept_options, required=True),
-                            "GWT": st.column_config.NumberColumn("Estimasi GWT (detik)", min_value=0.1, step=0.5)
-                        },
-                        use_container_width=True,
-                        height=240
-                    )
-                    edited_added = edited_added_raw[edited_added_raw['Tambah_Proses'] == True].copy()
-                    edited_added['Standard_MP_Baru'] = edited_added['GWT'] / takt_time_baru
-                    edited_added['Blc_MP_Baru'] = np.ceil(edited_added['Standard_MP_Baru'])
-                else:
-                    edited_added = pd.DataFrame(columns=["Department", "Process", "GWT", "Standard_MP_Baru", "Blc_MP_Baru"])
-                    st.info("Semua operasi PFC sudah tercocokkan dengan Yamazumi lama.")
-
-            # Gabungkan seluruh proses aktif Season Baru
-            df_ret_clean = df_retained[['Department', 'Proses_Yamazumi_Lama', 'GWT', 'Standard_MP_Baru', 'Blc_MP_Baru']].rename(columns={'Proses_Yamazumi_Lama': 'Process'})
-            df_new_all = pd.concat([
-                df_ret_clean,
-                edited_added[['Department', 'Process', 'GWT', 'Standard_MP_Baru', 'Blc_MP_Baru']]
-            ], ignore_index=True)
-
-            # Rekap per Departemen sesuai struktur sheet 'Productivity'
-            dept_order = [c["dept"] for c in DEPT_CONFIG]
-            rekap_rows = []
-            for d in dept_order:
-                sub = df_new_all[df_new_all['Department'] == d]
-                std_mp = sub['Standard_MP_Baru'].sum()
-                blc_mp = sub['Blc_MP_Baru'].sum()
-                pph_std = target_baru / std_mp if std_mp > 0 else 0
-                pph_blc = target_baru / blc_mp if blc_mp > 0 else 0
-                rekap_rows.append({
-                    "Department": d,
-                    "Total_GWT": round(sub['GWT'].sum(), 2),
-                    "Standard_MP": round(std_mp, 2),
-                    "Blc_MP": int(blc_mp),
-                    "PPH_Standard": round(pph_std, 2),
-                    "PPH_Blc": round(pph_blc, 2)
-                })
-            
-            rekap_rows.append({
-                "Department": "Indirect Manpower",
-                "Total_GWT": 0.0,
-                "Standard_MP": round(meta['indirect_std_mp'], 2),
-                "Blc_MP": meta['indirect_blc_mp'],
-                "PPH_Standard": round(target_baru / meta['indirect_std_mp'], 2),
-                "PPH_Blc": round(target_baru / meta['indirect_blc_mp'], 2)
+        best_sim = max(
+            (hitung_kecocokan_proses(r_old['Proses_PFC'], r_new['Proses_PFC']) for _, r_new in df_pfc_new.iterrows()),
+            default=0.0
+        )
+        if best_sim < 0.82:
+            pfc_hilang_list.append({
+                "Sheet_PFC": r_old['Sheet_PFC'],
+                "Proses_PFC_Dihapus": r_old['Proses_PFC'],
+                "Kemiripan_Terdekat_%": round(best_sim * 100, 1)
             })
-            df_rekap_dept = pd.DataFrame(rekap_rows)
 
-            total_std_mp_baru = df_rekap_dept['Standard_MP'].sum()
-            pph_std_baru = hitung_harmonic_pph(df_rekap_dept['PPH_Standard'])
-            pph_blc_baru = hitung_harmonic_pph(df_rekap_dept['PPH_Blc'])
+    pfc_baru_list = []
+    for _, r_new in df_pfc_new.iterrows():
+        if r_new['Normalized'] in old_norm_set:
+            continue
+        best_sim = max(
+            (hitung_kecocokan_proses(r_new['Proses_PFC'], r_old['Proses_PFC']) for _, r_old in df_pfc_old.iterrows()),
+            default=0.0
+        )
+        if best_sim < 0.82:
+            pfc_baru_list.append({
+                "Sheet_PFC": r_new['Sheet_PFC'],
+                "Proses_PFC_Baru": r_new['Proses_PFC']
+            })
 
-            pph_std_lama = meta['pph_std_lama'] if meta['pph_std_lama'] > 0 else (meta['hourly_target'] / (df_old['Standard_MP'].sum() + meta['indirect_std_mp']))
-            pph_blc_lama = meta['pph_blc_lama'] if meta['pph_blc_lama'] > 0 else (meta['hourly_target'] / (df_old['Blc_MP'].sum() + meta['indirect_blc_mp']))
-            selisih_pph_std = pph_std_baru - pph_std_lama
-            selisih_pph_blc = pph_blc_baru - pph_blc_lama
+    df_pfc_hilang = pd.DataFrame(pfc_hilang_list)
+    df_pfc_baru = pd.DataFrame(pfc_baru_list)
 
-            st.markdown("---")
-            st.subheader("📊 Perbandingan Sheet Productivity (Lama vs Baru)")
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("PPH Standard Lama", f"{pph_std_lama:.4f}")
-            m2.metric("PPH Standard Baru", f"{pph_std_baru:.4f}", delta=f"{selisih_pph_std:+.4f}")
-            m3.metric("PPH Blc Lama", f"{pph_blc_lama:.4f}")
-            m4.metric("PPH Blc Baru", f"{pph_blc_baru:.4f}", delta=f"{selisih_pph_blc:+.4f}")
+    st.markdown("### 🔍 Tahap 1: Hasil Compare Proses (PFC Lama vs PFC Baru)")
+    c_p1, c_p2, c_p3 = st.columns(3)
+    c_p1.metric("Total Proses di PFC Lama", f"{len(df_pfc_old)} proses")
+    c_p2.metric("🔴 Proses Hilang di PFC Baru", f"{len(df_pfc_hilang)} proses")
+    c_p3.metric("➕ Proses Baru di PFC Baru", f"{len(df_pfc_baru)} proses")
 
-            st.dataframe(df_rekap_dept, use_container_width=True)
-
-            b1, b2 = st.columns(2)
-            with b1:
-                if st.button("☁️ Simpan Rekap ke Google Sheets (Untuk SPSS)", type="primary", use_container_width=True):
-                    existing_data = conn.read(ttl=0)
-                    new_row = pd.DataFrame([{
-                        "tanggal": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                        "model_name": meta['model_name'],
-                        "season_lama": meta['season'],
-                        "season_baru": season_baru,
-                        "hourly_target": target_baru,
-                        "pph_lama": round(pph_std_lama, 4),
-                        "pph_baru": round(pph_std_baru, 4),
-                        "selisih_pph": round(selisih_pph_std, 4),
-                        "mp_lama": round(df_old['Standard_MP'].sum() + meta['indirect_std_mp'], 2),
-                        "mp_baru": round(total_std_mp_baru, 2),
-                        "proses_dihapus": len(df_deleted),
-                        "proses_ditambah": len(edited_added)
-                    }])
-                    updated_df = pd.concat([existing_data, new_row], ignore_index=True)
-                    conn.update(data=updated_df)
-                    st.success("✅ Tersimpan ke database Google Sheets!")
-
-            with b2:
-                buf = io.BytesIO()
-                with pd.ExcelWriter(buf, engine='openpyxl') as writer:
-                    df_rekap_dept.to_excel(writer, index=False, sheet_name='Productivity_Baru')
-                    df_new_all.to_excel(writer, index=False, sheet_name='Summary_Yamazumi_Baru')
-                    df_deleted.to_excel(writer, index=False, sheet_name='Proses_Dihapus')
-                st.download_button(
-                    label="📥 Download Hasil Yamazumi & Productivity (.xlsx)",
-                    data=buf.getvalue(),
-                    file_name=f"Yamazumi_{season_baru}_{meta['model_name'][:20]}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True
-                )
-
-        except Exception as e:
-            st.error(f"Terjadi kesalahan pembacaan file: {e}")
-
-with tab2:
-    st.subheader("☁️ Database Riwayat Tim IE (Google Sheets)")
-    try:
-        df_db = conn.read(ttl=0)
-        if not df_db.empty:
-            st.dataframe(df_db, use_container_width=True)
-            fig = px.bar(
-                df_db, x='model_name', y=['pph_lama', 'pph_baru'],
-                barmode='group', title="Perbandingan PPH Lama vs PPH Baru",
-                labels={'value': 'Total PPH (Harmonic)', 'model_name': 'Model Sepatu'}
-            )
-            st.plotly_chart(fig, use_container_width=True)
-            
-            buf_spss = io.BytesIO()
-            with pd.ExcelWriter(buf_spss, engine='openpyxl') as writer:
-                df_db.to_excel(writer, index=False, sheet_name='Data_SPSS')
-            st.download_button(
-                label="📥 Export ke Excel untuk Uji Paired Sample t-Test (SPSS)",
-                data=buf_spss.getvalue(),
-                file_name="Data_SPSS_IE_Measurement.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
+    col_t1, col_t2 = st.columns(2)
+    with col_t1:
+        st.error(f"🗑️ Proses di PFC Lama yang Dihapus di PFC Baru ({len(df_pfc_hilang)} proses)")
+        if not df_pfc_hilang.empty:
+            st.dataframe(df_pfc_hilang, use_container_width=True, height=220)
         else:
-            st.info("Database masih kosong. Silakan lakukan compare di Tab 1 terlebih dahulu.")
-    except Exception:
-        st.warning("Pastikan pengaturan Secrets Google Sheets sudah dihubungkan di Streamlit Cloud.")
+            st.success("Tidak ada proses yang dihapus antara PFC Lama dan PFC Baru!")
+
+    with col_t2:
+        st.info(f"➕ Proses Baru yang Muncul di PFC Baru ({len(df_pfc_baru)} proses)")
+        if not df_pfc_baru.empty:
+            st.dataframe(df_pfc_baru, use_container_width=True, height=220)
+        else:
+            st.success("Tidak ada penambahan proses baru di PFC Baru.")
+
+    # ==========================================
+    # TAHAP 2: CEK PROSES DI YAMAZUMI
+    # ==========================================
+    st.markdown("---")
+    st.markdown("### 🏭 Tahap 2: Cek Proses di Yamazumi (Hapus Proses yang Hilang)")
+    st.caption("Sistem mencocokkan proses PFC yang hilang ke dalam Yamazumi. Posisi **Water Spider / Aktual Lini** otomatis dipertahankan (`Stay`) karena memang tidak ada di PFC dan disesuaikan kondisi aktual lapangan.")
+
+    ymz_rows = []
+    for _, r_y in df_ymz.iterrows():
+        dept = r_y['Department']
+        proc = r_y['Process']
+        mp = r_y['Standard_MP']
+
+        if r_y['Is_Actual_Non_PFC']:
+            ymz_rows.append({
+                "Hapus_Proses?": False,
+                "Status": "🛡️ Aktual Yamazumi (Non-PFC)",
+                "Department": dept,
+                "Proses_di_Yamazumi": proc,
+                "Pemicu_dari_PFC": "Water Spider / Suplai Aktual (Tidak ada di PFC)",
+                "Kecocokan_%": 0.0,
+                "Standard_MP": mp
+            })
+            continue
+
+        best_score = 0.0
+        best_trigger = "-"
+        if not df_pfc_hilang.empty:
+            for _, r_h in df_pfc_hilang.iterrows():
+                sc = hitung_kecocokan_proses(proc, r_h['Proses_PFC_Dihapus'])
+                if sc > best_score:
+                    best_score = sc
+                    best_trigger = f"[{r_h['Sheet_PFC']}] {r_h['Proses_PFC_Dihapus']}"
+
+        harus_hapus = best_score >= 0.55
+        ymz_rows.append({
+            "Hapus_Proses?": harus_hapus,
+            "Status": "🔴 Hapus dari Yamazumi" if harus_hapus else "🟢 Tetap Stay",
+            "Department": dept,
+            "Proses_di_Yamazumi": proc,
+            "Pemicu_dari_PFC": best_trigger if best_score >= 0.40 else "-",
+            "Kecocokan_%": round(best_score * 100, 1),
+            "Standard_MP": mp
+        })
+
+    df_ymz_eval = pd.DataFrame(ymz_rows)
+
+    f_mode = st.radio(
+        "Tampilkan baris Yamazumi:",
+        ["🔴 Hanya yang Terdeteksi Dihapus & Kandidat Terdekat", "📋 Semua Proses Yamazumi"],
+        horizontal=True
+    )
+
+    if f_mode.startswith("🔴"):
+        df_view = df_ymz_eval[(df_ymz_eval['Hapus_Proses?'] == True) | (df_ymz_eval['Kecocokan_%'] >= 35.0)].copy()
+        if df_view.empty:
+            df_view = df_ymz_eval.copy()
+    else:
+        df_view = df_ymz_eval.copy()
+
+    edited_ymz = st.data_editor(
+        df_view,
+        column_config={
+            "Hapus_Proses?": st.column_config.CheckboxColumn("Hapus?", default=False),
+            "Kecocokan_%": st.column_config.ProgressColumn("Kecocokan Proses", min_value=0, max_value=100, format="%.0f%%"),
+            "Standard_MP": st.column_config.NumberColumn("Std M/P", format="%.4f")
+        },
+        disabled=["Status", "Department", "Proses_di_Yamazumi", "Pemicu_dari_PFC", "Kecocokan_%", "Standard_MP"],
+        use_container_width=True,
+        height=340
+    )
+
+    df_ymz_eval.update(edited_ymz)
+    df_stay = df_ymz_eval[df_ymz_eval['Hapus_Proses?'] == False].copy()
+    df_dihapus = df_ymz_eval[df_ymz_eval['Hapus_Proses?'] == True].copy()
+
+    # ==========================================
+    # TAHAP 3: DAMPAK KE MANPOWER & PPH (EXACT FORMULA)
+    # ==========================================
+    st.markdown("---")
+    st.markdown("### 📈 Tahap 3: Dampak Penghapusan Proses terhadap Manpower & PPH")
+
+    target = meta['hourly_target']
+    ind_mp = meta['indirect_std_mp']
+
+    rekap_dept = []
+    for cfg in DEPT_CONFIG:
+        d = cfg["dept"]
+        mp_lama = df_ymz_eval[df_ymz_eval['Department'] == d]['Standard_MP'].sum()
+        mp_baru = df_stay[df_stay['Department'] == d]['Standard_MP'].sum()
+        pph_lama = target / mp_lama if mp_lama > 0 else 0.0
+        pph_baru = target / mp_baru if mp_baru > 0 else 0.0
+
+        rekap_dept.append({
+            "Department": d,
+            "Proses_Dihapus": int((df_dihapus['Department'] == d).sum()),
+            "Std_MP_Lama": round(mp_lama, 4),
+            "Std_MP_Baru": round(mp_baru, 4),
+            "Selisih_MP": round(mp_baru - mp_lama, 4),
+            "PPH_Lama": round(pph_lama, 2),
+            "PPH_Baru": round(pph_baru, 2),
+            "Kenaikan_PPH": round(pph_baru - pph_lama, 2)
+        })
+
+    rekap_dept.append({
+        "Department": "Indirect Manpower",
+        "Proses_Dihapus": 0,
+        "Std_MP_Lama": round(ind_mp, 4),
+        "Std_MP_Baru": round(ind_mp, 4),
+        "Selisih_MP": 0.0,
+        "PPH_Lama": round(target / ind_mp, 2),
+        "PPH_Baru": round(target / ind_mp, 2),
+        "Kenaikan_PPH": 0.0
+    })
+
+    df_rekap = pd.DataFrame(rekap_dept)
+
+    total_mp_lama = df_ymz_eval['Standard_MP'].sum() + ind_mp
+    total_mp_baru = df_stay['Standard_MP'].sum() + ind_mp
+
+    total_pph_lama = meta['pph_sheet_lama'] if meta['pph_sheet_lama'] > 0 else hitung_harmonic_pph(df_rekap['PPH_Lama'])
+    total_pph_baru = hitung_harmonic_pph([
+        (target / r['Std_MP_Baru']) if r['Std_MP_Baru'] > 0 else 0.0
+        for _, r in df_rekap.iterrows()
+    ])
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Proses Yamazumi Dihapus", f"{len(df_dihapus)} proses")
+    m2.metric("Total Std M/P Baru", f"{total_mp_baru:.2f}", delta=f"{total_mp_baru - total_mp_lama:+.2f}", delta_color="inverse")
+    m3.metric("Total PPH Lama", f"{total_pph_lama:.4f}")
+    m4.metric("Total PPH Baru (Naik)", f"{total_pph_baru:.4f}", delta=f"{total_pph_baru - total_pph_lama:+.4f}")
+
+    st.dataframe(df_rekap, use_container_width=True)
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine='openpyxl') as writer:
+        df_rekap.to_excel(writer, index=False, sheet_name='1_Update_Productivity_PPH')
+        df_dihapus[['Department', 'Proses_di_Yamazumi', 'Pemicu_dari_PFC', 'Standard_MP']].to_excel(
+            writer, index=False, sheet_name='2_Proses_Yamazumi_Dihapus'
+        )
+        df_stay[['Status', 'Department', 'Proses_di_Yamazumi', 'Standard_MP']].to_excel(
+            writer, index=False, sheet_name='3_Proses_Yamazumi_Stay'
+        )
+        df_pfc_hilang.to_excel(writer, index=False, sheet_name='4_Compare_PFC_Hilang')
+        df_pfc_baru.to_excel(writer, index=False, sheet_name='5_Compare_PFC_Baru')
+
+    st.download_button(
+        label="📥 Download Hasil Update Yamazumi & PPH (.xlsx)",
+        data=buf.getvalue(),
+        file_name=f"Update_Yamazumi_{meta['model'][:25]}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        use_container_width=True
+    )
